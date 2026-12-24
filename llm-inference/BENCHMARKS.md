@@ -43,6 +43,9 @@ Method: `llama-bench -p 512 -n 128`. Two metrics:
 | Ornith-1.5-35B-A3B (MoE, qwen35moe hybrid SSM) | Q4_K_M | 20.35 GiB | 99 + ncmoe=33 | 177.5 | 55.3 | Within noise of 34. |
 | Ornith-1.5-35B-A3B (MoE, qwen35moe hybrid SSM) | Q4_K_M | 20.35 GiB | 99 + ncmoe=32 | 267.5 | 56.5 | Fastest tg, no OOM (VM still holding ~8 GB RAM — more headroom than the Qwen3.6-35B run). |
 | **Ternary Bonsai 2 27B** (dense, hybrid attn, Qwen3.8-27B base) | **PTQ1_0** (1.75 bpw ternary) | **5.53 GiB** | **99 (all)** | **347.0 ± 2.2** | **31.7 ± 0.0** | **A dense 27B entirely in 8 GB VRAM.** 4× the tg of Qwen3.6-27B at Q3 (7.8). Needs [PrismML's llama.cpp fork](https://github.com/PrismML-Eng/llama.cpp) (`9a9394a`); `-fa 1`, 3 reps. |
+| Inkling-2-Mini-Uncensored (MoE 26B-A3.4B, *looped*, vision) | AD-Q4_K | 15.38 GiB | 99 + ncmoe=24 | 332.2 ± 8.3 | 24.6 ± 0.3 | All experts on CPU — baseline. llama.cpp master `0fd7adf8e`, `-fa 1 -t 8`, 3 reps. |
+| Inkling-2-Mini-Uncensored (MoE 26B-A3.4B, *looped*, vision) | AD-Q4_K | 15.38 GiB | 99 + ncmoe=15 | 430.9 ± 11.3 | 30.1 ± 0.4 | Stock sweet spot (ncmoe=14 OOMs). GPU holds the experts of layers 15–23, but only 3 of those are looped. |
+| Inkling-2-Mini-Uncensored (MoE 26B-A3.4B, *looped*, vision) | AD-Q4_K | 15.38 GiB | **99 + looped-first `-ot`** | **555.4 ± 2.4** | **36.4 ± 0.4** | **Sweet spot: +21 % tg, +29 % pp over stock at the same VRAM.** GPU holds the experts of looped layers 6–14 instead. [Details below](#inkling-2-mini--a-looped-moe-choose-which-experts-stay-on-the-gpu). |
 
 ### Clean apples-to-apples — same build `b1-1719747`, same session, 3 reps each, VM resident (~8 GB RAM held)
 
@@ -62,12 +65,104 @@ Both 35B/A3B/256-expert MoEs at the same `-ngl 99 -ncmoe 34`, back-to-back, so b
 - **Ornith-1.5-35B-A3B is ~11 % faster than Qwen3.6-35B-A3B, not 50 %**: on the same build (`b1-1719747`), same session, 3 reps each at `ncmoe=34`, Ornith does **52.9 ± 1.9 t/s** vs Qwen3.6's **47.5 ± 0.6**. The earlier "~50 % faster" reading was a **cross-build artifact** — it compared Ornith on the new build against Qwen3.6's *old-build* 37.8. Once both run on the same build the real gap is modest (~11 %), and Ornith's own headline 56.2 was a lucky single sample; the 3-rep average is 52.9. Ornith still never OOMs across the ncmoe 32–37 sweep (curve plateaus ~53–56 t/s), and this whole comparison was made with ~8 GB RAM held by a VM, so both numbers are conservative floors.
 - **Gemma 4 26B-A4B at 28.7 t/s**: a third MoE, and the most instructive contrast. It's the *smallest* of the three MoEs on disk (15.8 GiB) yet the *second-slowest* — and it can only push **2 of 30 expert layers onto the GPU** before OOM, vs the 17 that Qwen 3 30B-A3B managed. Two causes: (a) Gemma's **262K-token vocabulary** makes the embedding + output tensors enormous (~1 GB+ each at Q4) and those sit on the GPU, eating the VRAM that would otherwise hold experts; (b) **4B active params** (vs 3B for the Qwen MoEs) is 33 % more compute per token. The MoE trick still works — 28.7 t/s is very usable — but vocabulary size and active-param count both bend the result. *Total parameter count tells you almost nothing about speed.* **For the full bandwidth-arithmetic walkthrough of why these three MoEs run at three different speeds, see [LESSONS_LEARNED.md §5.7](LESSONS_LEARNED.md).**
 - **Ternary Bonsai 2 27B at 31.7 t/s, with the whole model on the GPU**: a *dense* 27B (Qwen3.8-27B base) compressed to ternary weights {−1, 0, +1} at 1.75 bits each, in a 5.9 GB file. It's the first 27B-class model in this table that doesn't spill into system RAM. That's why it's 4× faster than the Qwen3.6-27B Q3 row (7.8 t/s, which had to offload), though still slower than the 3B-active MoEs (a dense model runs all 27B weights per token). It isn't just small; it's good: on the decision tests in [DIFFUSIONGEMMA.md](DIFFUSIONGEMMA.md) it scored **92.5 % / 86.5 %**, against Qwen 3 30B-A3B's 83 % / 65.5 %, with the best calibration of any language model tested, including TypeSafe's Jev (only the small Laya classifier, asked as a choice, scored lower).
+- **Inkling 2 Mini at 36.4 t/s, because of *which* experts sit on the GPU**: Inkling runs its middle 12 layers three times per token (a "loop"), so those layers' experts are read 3× as often. Stock `-ncmoe` always keeps the *last* layers' experts on the GPU, and here those are mostly the non-looped ones. Putting the looped layers' experts on the GPU instead, with one `-ot` regex, makes it 21 % faster at the same VRAM (30.1 → 36.4 t/s). DSpark speculative decoding, +29 % on the publisher's A100, makes it *slower* on this laptop. Full sweep in the [Inkling section](#inkling-2-mini--a-looped-moe-choose-which-experts-stay-on-the-gpu).
 - **Phi-4-reasoning 14B at 23.8 t/s**: smartest *dense* model that still feels usable. Best per-byte reasoning quality.
 - **Qwen3.6-27B dense at 7.8 t/s**: the dense penalty is dramatic. A 27B *dense* model is **~7× slower** than a 30B *MoE* on the same hardware. This is the most important contrast in the table — it makes the case for MoE on small VRAM concrete.
 - Pattern for MoE on small VRAM: use `-ngl 99 -ncmoe N` to keep attention on GPU, push experts to CPU. Tune N down until OOM, then back off by 1.
 - Pattern for dense on small VRAM: use `-ngl N` directly. Find the largest N that loads, no MoE escape hatch.
 - **The peak isn't always the most aggressive ncmoe**: for Qwen3.6-35B-A3B, ncmoe=34 (37.8 t/s) beats ncmoe=31 (36.7 t/s) and ncmoe=30 (33.7 t/s, volatile) even though both still fit. Past a point, KV cache + compute buffers compete with the experts you crammed onto the GPU and decode slows. *Sweet spot is the fastest stable run, not the lowest ncmoe that loads.*
 - VRAM at the 30B MoE sweet spot: ~7.4 GB used (most of the 7.7 GB available).
+
+## Inkling 2 Mini — a looped MoE: choose *which* experts stay on the GPU
+
+Model: [`AtomicChat/Inkling-2-Mini-Uncensored-GGUF`](https://huggingface.co/AtomicChat/Inkling-2-Mini-Uncensored-GGUF), `AD-Q4_K` (16.5 GB file). It's an uncensored build of `thinkingmachines/Inkling-2-Mini` (a rank-1 refusal-direction LoRA baked into the weights): a 26.4B MoE with 3.4B active, 128 experts with 8 active, text + image input, 1M context. Needs a llama.cpp build with the `inkling2_loop` architecture (merged in PR #32694). Measured on master `0fd7adf8e` (2026-12-25). A large download was writing to a USB disk during all runs, so treat the numbers as slight floors.
+
+### What's different: a loop
+
+The GGUF has 24 layers, but layers 6–17 form a block that runs **3 times per token** (`inkling2_loop.loop.start = 6`, `loop.end = 18`, `loop.count = 3`). That's 48 layer passes from 24 layers' weights. Each layer's experts are 587 MiB at Q4; everything that isn't an expert is 1.6 GiB. A looped layer's experts are read on 3 passes, a normal layer's on 1.
+
+`-ncmoe N` puts the experts of the *first* N layers on the CPU, so the GPU always keeps the *last* layers, and in Inkling the last six (18–23) aren't looped. A negative-lookahead `-ot` regex keeps the looped layers' experts on the GPU instead:
+
+```bash
+-ngl 99 -ot 'blk\.(?!(6|7|8|9|10|11|12|13|14)\.)[0-9]+\.ffn_(gate_up|down)_exps=CPU'
+```
+
+Both fit 9 expert layers in VRAM. Out of the 48 expert passes per token, stock `-ncmoe 15` serves 15 from the GPU (layers 15–17 × 3 + 18–23 × 1), and looped-first serves 27 (layers 6–14 × 3). The CPU's share drops from 33 passes to 21.
+
+### Sweep 1 — `llama-bench`, `-ngl 99 -fa 1 -t 10`, 2 reps
+
+| Expert placement | Layers with experts on GPU | Expert passes on GPU (of 48) | pp512 (t/s) | tg128 (t/s) |
+|---|---|---:|---:|---:|
+| ncmoe=24 (all on CPU) | — | 0 | 319.2 | 22.8 |
+| ncmoe=20 | 20–23 | 4 | 366.4 | 25.6 |
+| ncmoe=18 | 18–23 | 6 | 386.1 | 25.5 |
+| ncmoe=17 | 17–23 | 9 | 399.3 | 27.5 |
+| ncmoe=16 | 16–23 | 12 | 417.5 | 28.3 |
+| ncmoe=15 | 15–23 | 15 | 433.1 | 29.6 |
+| ncmoe=14 | 14–23 | — | — | — **OOM** |
+| looped-first, 6 layers | 6–11 | 18 | 480.8 | 31.0 |
+| looped-first, 7 layers | 6–12 | 21 | 501.5 | 32.3 |
+| looped-first, 8 layers | 6–13 | 24 | 524.9 | 33.9 |
+| **looped-first, 9 layers** | **6–14** | **27** | **554.0** | **35.5** |
+| looped-first, 10 layers | 6–15 | — | — | — **OOM** |
+
+With 6 expert layers on the GPU, looped-first (31.0) already beats the best stock setting with 9 (29.6). Speed follows *expert passes on the GPU*, not layers on the GPU.
+
+**Threads** (looped-first 9): `-t 4` 33.3 · `-t 6` 36.3 · **`-t 8` 36.6** · `-t 10` 35.5 · `-t 12` 33.6 · `-t 16` 34.0 · `-t 20` 26.1 tg128; pp512 stays ~556 at every setting. More than 8 threads hurts decoding on the 4 Zen 5 + 6 Zen 5c cores.
+
+**Squeezing in a 10th layer**: `-ub 256` halves the compute buffer (788 → 430 MiB), which is enough for half of layer 15's experts (`down_exps` only). tg128 goes to 36.9 (+0.5, within noise), but pp512 drops from 556 to 352. Not worth it.
+
+### Sweep 2 — `llama-server`, 8K context, q8_0 KV, `-t 8`
+
+Measured with [`inkling_server_bench.py`](inkling_server_bench.py): three greedy chat prompts (code, explanation, JSON) × 256 tokens, decode tok/s = total generated tokens ÷ total decode time. Raw results: [`inkling_server_bench.json`](inkling_server_bench.json).
+
+| Setup | Decode (t/s) | Peak VRAM | Notes |
+|---|---:|---:|---|
+| ncmoe=15 (stock) | 29.6 | 7661 MiB | |
+| **looped-first 9** | **35.7** | 7659 MiB | **Best.** Matches llama-bench. |
+| looped-first 8 | 33.9 | 7071 MiB | |
+| looped-first 7 | 32.7 | 6485 MiB | |
+
+Context that fits in the server (`-fa on`): **looped 9** → 4K (f16 KV) or 8K (q8_0 KV); **looped 8** → 16K (f16) or 32K (q8_0); **looped 7** → 32K (f16) or 64K (q8_0). For long chats, give up one looped layer per doubling of context.
+
+### DSpark speculative decoding doesn't pay off here
+
+The repo ships a 481 MiB DSpark drafter (`dspark-Inkling-2-Mini-Q8_0.gguf`; `--spec-type draft-dspark` is now in llama.cpp master). The publisher measured **+29 %** on an A100 40 GB (46.5 → 59.9 t/s). On this laptop:
+
+| Setup | Decode (t/s) | Drafts accepted | Peak VRAM |
+|---|---:|---:|---:|
+| looped 7, no DSpark | **32.7** | — | 6485 MiB |
+| looped 7 + DSpark, 2 draft tokens | 32.4 | 47.9 % (374/781) | 7313 MiB |
+| looped 7 + DSpark, 3 draft tokens | 29.4 | 39.5 % (414/1048) | 7317 MiB |
+| looped 7 + DSpark, 4 draft tokens | 26.2 | 31.4 % (424/1350) | 7323 MiB |
+| looped 6 + DSpark, 2 / 3 / 4 | 30.3 / 28.3 / 25.1 | 48.8 / 41.3 / 33.2 % | 6.7 GB |
+| looped 8 + DSpark | — | — | **Doesn't fit**: out of VRAM at load with 4 draft tokens; with 2 and 3 the server died on its first request (likely the same) |
+
+The drafter itself works: 39.5 % acceptance at 3 draft tokens, against the publisher's 42.7 %. The laptop's economics are the problem. (1) The drafter and its KV cache take ~0.8 GB of VRAM, about one looped expert layer's worth, so the main model loses GPU experts. (2) Checking *k* drafted tokens is one batch, but each token routes to its own 8 experts, so the work on CPU-resident experts grows with the batch. On an A100 that check is nearly free because all experts are in VRAM; here the CPU does it. Best DSpark (32.4) never beats the best plain setup (35.7).
+
+### The new MoE expert cache (`--moe-cache-mib` / `--moe-cache-fit`)
+
+This llama.cpp build can keep a GPU cache of hot experts for layers whose experts live on the CPU.
+
+| Setup | Decode (t/s) | Notes |
+|---|---:|---|
+| all experts on CPU + `--moe-cache-fit` | 28.0 | Up from 24.6 with no cache (llama-bench, `-t 8`). Useful if you don't hand-place experts. |
+| looped 6 + `--moe-cache-mib 1200` | 22.8 | Worse than plain looped 6 (31.0): moving experts in and out costs more than the hits save. |
+| looped 8 + `--moe-cache-fit` | 34.1 | Same as plain looped 8 (33.9). With VRAM already full, there's nothing left to cache. |
+
+A fixed placement of the experts that are read most beats a dynamic cache on this model.
+
+### Recommended command
+
+```bash
+./llama-server -m Inkling-2-Mini-Uncensored-AD-Q4_K.gguf \
+  --mmproj mmproj-Inkling-2-Mini-Uncensored-F16.gguf --no-mmproj-offload \
+  -ngl 99 -fa on -t 8 -c 8192 -ctk q8_0 -ctv q8_0 --jinja \
+  -ot 'blk\.(?!(6|7|8|9|10|11|12|13|14)\.)[0-9]+\.ffn_(gate_up|down)_exps=CPU'
+# 32K context: drop "|14" from the regex (looped 8, ~34 t/s)
+```
+
+Sanity check with this command: a correct two-sentence answer about MoE offload (273 tokens at 35.9 t/s), and it named the Firefox logo from a 256 px PNG (77 tokens at 35.8 t/s). The model **always writes a reasoning block first**, even with `reasoning_effort: "none"`. That only sets "Thinking effort level: 0" in the prompt; it doesn't skip the block, so leave room in `max_tokens`.
 
 ## TurboQuant KV cache compression — long-context demo
 
@@ -219,6 +314,7 @@ Ornith 35B-A3B  █████████████████████�
 3.6 35B-A3B MoE ████████████████████████ 47.5           ← same-build re-run (was 37.8 on old build)
 Gemma4 26B-A4B  ██████████████ 28.7                      ← MoE, but 262K vocab + 4B active limit offload
 Bonsai 27B tern ████████████████ 31.7                   ← dense 27B at 1.75 bits: all 5.5 GiB on the GPU
+Inkling 2 Mini  █████████████████ 36.4                  ← looped MoE: GPU keeps the experts that run 3×/token
 Phi-4 14B       ████████████ 23.8                       ← dense, tight fit
 DiffusionGemma  ███████ 14.6                             ← same backbone as Gemma4, but text *diffusion*: 256-tok blocks
 Qwen3.6-27B     ████ 7.8                                 ← dense penalty: 27B busts VRAM

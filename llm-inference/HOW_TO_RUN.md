@@ -420,6 +420,19 @@ Example with **Phi-4-reasoning 14B** (40 layers, 8.4 GB at Q4_K_M, dense):
 
 You only get one knob, and the speed penalty for each layer pushed off-GPU is bigger than for MoE. This is exactly why MoE is so attractive for our laptop class.
 
+### 5.10 Looped models: choose *which* experts stay on the GPU
+
+`-ncmoe N` always keeps the experts of the *last* layers on the GPU. That's right when every layer runs once per token. Some newer models reuse layers: **Inkling 2 Mini** runs layers 6–17 three times per token (`inkling2_loop.loop.start/end/count` in the GGUF metadata). A looped layer's experts are read 3× as often, so they're the ones worth the VRAM.
+
+`-ot` (`--override-tensor`) takes a regex. A negative lookahead says "every layer's experts go to the CPU *except* these":
+
+```bash
+./llama-server -m Inkling-2-Mini-Uncensored-AD-Q4_K.gguf -ngl 99 -fa on -t 8 \
+  -ot 'blk\.(?!(6|7|8|9|10|11|12|13|14)\.)[0-9]+\.ffn_(gate_up|down)_exps=CPU'
+```
+
+Same VRAM as `-ncmoe 15` (9 layers of experts each), but 36.4 vs 30.1 tok/s, because the GPU now serves 27 of the 48 expert passes per token instead of 15. Two tips: in `llama-bench`, separate several overrides with `;` (a `,` starts a new test case); in `llama-server`/`llama-cli`, use `,`. The general rule: **put on the GPU the experts that are read most per token**, which isn't always the last layers. Full sweep in [BENCHMARKS.md](BENCHMARKS.md#inkling-2-mini--a-looped-moe-choose-which-experts-stay-on-the-gpu).
+
 ### 5.9 Cheat sheet
 
 | Model type | Knobs | Strategy |
@@ -427,6 +440,7 @@ You only get one knob, and the speed penalty for each layer pushed off-GPU is bi
 | Small dense (fits VRAM) | `-ngl 99` | Just offload everything; done. |
 | Big dense (overflows VRAM) | `-ngl <N>` | Binary search on N until you find the largest that loads. |
 | Big MoE (overflows VRAM) | `-ngl 99 -ncmoe <N>` | Predict ncmoe from §5.7, then decrement until OOM, back off by 1. |
+| *Looped* MoE (layers reused per token, e.g. Inkling 2) | `-ngl 99 -ot '<regex>=CPU'` | Keep the looped layers' experts on the GPU first (§5.10), then add more until OOM. |
 
 The decision flowchart:
 
@@ -635,6 +649,8 @@ Replace `<MODEL>` with the absolute path to your `.gguf`. Always run from `build
 ./llama-cli -m <MODEL> -ngl 99 -ncmoe 31 -c 8192     # Qwen 3 30B-A3B sweet spot
 ./llama-cli -m <MODEL> -ngl 99 -ncmoe 34 -c 8192     # Qwen3.6-35B-A3B sweet spot
 ./llama-cli -m <MODEL> -ngl 99 -ncmoe 28 -c 8192     # Gemma 4 26B-A4B sweet spot (big vocab → little offload)
+./llama-cli -m <MODEL> -ngl 99 -fa on -t 8 -c 8192 -ctk q8_0 -ctv q8_0 \
+  -ot 'blk\.(?!(6|7|8|9|10|11|12|13|14)\.)[0-9]+\.ffn_(gate_up|down)_exps=CPU'   # Inkling 2 Mini (looped layers' experts on GPU, §5.10)
 ```
 
 ### Chat (dense model that doesn't fit, e.g. Qwen3.6-27B)
